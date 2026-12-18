@@ -214,6 +214,7 @@
       const h = f.text.match(/^#{1,3}\s+(.+)$/m);
       return { title: h ? h[1].trim() : f.name.replace(/\.md$/i, ''), href: f.name, level: 0 };
     });
+    bookZip = null;
     mountSections(sections, '');
   }
 
@@ -718,10 +719,11 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
         }
       }
 
-      sectionContents.push({ html, href: item.href });
+      sectionContents.push({ html, href: item.href, path: entry.name });
     }
 
     // 9. Build final HTML with section anchors
+    bookZip = zip;  // kept for in-place editing
     mountSections(sectionContents, mergedCss);
   }
 
@@ -734,6 +736,8 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
   const EDGE = () => innerHeight * 2;  // keep this much text beyond the screen
 
   function mountSections(sectionContents, css) {
+    editing = null;  // its DOM is about to be replaced
+    closeMenu();
     bookSections = sectionContents;
     win = { start: 0, end: 0 };
     reader.innerHTML = '';
@@ -754,7 +758,8 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
 
   function buildSection(i) {
     const sec = bookSections[i];
-    if (sec.html == null) sec.html = marked.parse(sec.md);
+    if (sec.html == null) sec.html = renderMarkdownBlocks(sec);
+    if (!sec.indexed) { sec.html = indexBlocks(sec.html); sec.indexed = true; }
 
     const wrap = document.createElement('div');
     wrap.className = 'section-wrap';
@@ -783,6 +788,296 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
     return wrap;
   }
 
+  /* ── In-place editing ──
+     Right click (long press on a phone) on a paragraph → "Редактировать".
+     .md chapters: each top-level markdown block is rendered separately and tagged
+     with data-src = its token index, so an edit replaces exactly that block's source
+     and is written back to the chapter file. EPUB: block elements are numbered in
+     document order (the same order as in the chapter's XHTML), the edited element
+     is put back into that file and the book is re-saved. */
+  let bookZip = null;    // JSZip of the open EPUB
+  let editing = null;    // { i, k, el, editor, bar, md, html, text }
+  const BLOCKS = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,dt,dd,td,th,pre';
+
+  function renderMarkdownBlocks(sec) {
+    const tokens = marked.lexer(sec.md);
+    sec.tokens = tokens;
+    const tpl = document.createElement('template');
+    let html = '';
+    tokens.forEach((t, k) => {
+      if (t.type === 'space') return;
+      tpl.innerHTML = marked.parser(Object.assign([t], { links: tokens.links }));
+      [...tpl.content.children].forEach(el => { el.dataset.src = k; });
+      html += tpl.innerHTML;
+    });
+    sec.indexed = true;
+    return html;
+  }
+
+  // innermost block elements only (a <li> holding a <p> → the <p>)
+  function editableBlocks(root) {
+    return [...root.querySelectorAll(BLOCKS)].filter(el => !el.querySelector(BLOCKS));
+  }
+
+  function indexBlocks(html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    editableBlocks(tpl.content).forEach((el, k) => { el.dataset.src = k; });
+    return tpl.innerHTML;
+  }
+
+  /* context menu */
+  const ctxMenu = document.createElement('div');
+  ctxMenu.className = 'ctx-menu';
+  ctxMenu.hidden = true;
+  document.body.appendChild(ctxMenu);
+
+  function closeMenu() { ctxMenu.hidden = true; }
+
+  function showMenu(x, y, items) {
+    ctxMenu.innerHTML = '';
+    for (const [label, action] of items) {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.addEventListener('click', () => { closeMenu(); action(); });
+      ctxMenu.appendChild(b);
+    }
+    ctxMenu.hidden = false;
+    const r = ctxMenu.getBoundingClientRect();
+    ctxMenu.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 4)) + 'px';
+    ctxMenu.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 4)) + 'px';
+  }
+
+  reader.addEventListener('contextmenu', e => {
+    if (e.shiftKey) return;  // Shift + right click → the browser's own menu
+    const el = e.target.closest('[data-src]');
+    if (!el || !reader.contains(el) || el.isContentEditable || el.closest('.edit-bar')) return;
+    e.preventDefault();
+    const items = [['Редактировать', () => startEdit(el)]];
+    const sel = String(getSelection());
+    if (sel.trim()) items.push(['Копировать', () => navigator.clipboard?.writeText(sel)]);
+    showMenu(e.clientX, e.clientY, items);
+  });
+  document.addEventListener('pointerdown', e => { if (!ctxMenu.contains(e.target)) closeMenu(); });
+  window.addEventListener('scroll', closeMenu, { passive: true });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
+
+  function toast(text) {
+    const t = document.createElement('div');
+    t.className = 'toast';
+    t.textContent = text;
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 3500);
+  }
+
+  function startEdit(el) {
+    if (editing) cancelEdit();
+    const wrap = el.closest('.section-wrap');
+    const i = +wrap.dataset.i;
+    const k = +el.dataset.src;
+    const sec = bookSections[i];
+    editing = { i, k, el };
+
+    if (sec.md != null) {
+      // markdown: a textarea with the block's source in place of the block
+      const blockEls = [...wrap.querySelectorAll(`.section-content > [data-src="${k}"]`)];
+      const ta = document.createElement('textarea');
+      ta.className = 'block-editor';
+      ta.value = sec.tokens[k].raw.replace(/\s+$/, '');
+      ta.spellcheck = true;
+      blockEls[0].before(ta);
+      blockEls.forEach(b => { b.hidden = true; });
+      const fit = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; };
+      ta.addEventListener('input', fit);
+      ta.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveEdit(); }
+        if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
+      });
+      Object.assign(editing, { editor: ta, hiddenEls: blockEls, md: true });
+      requestAnimationFrame(fit);
+    } else {
+      if (el.querySelector('img, svg, video, audio')) {
+        editing = null;
+        toast('Блоки с картинками редактировать нельзя');
+        return;
+      }
+      // EPUB: edit the element itself, keeping its inline formatting
+      editing.html = el.innerHTML;
+      editing.text = el.textContent;
+      el.contentEditable = 'true';
+      el.classList.add('editing');
+      el.addEventListener('keydown', onEpubKey);
+      el.addEventListener('paste', onPlainPaste);
+      editing.editor = el;
+    }
+
+    const bar = document.createElement('div');
+    bar.className = 'edit-bar';
+    bar.innerHTML = `<button class="edit-save">Сохранить</button><button class="edit-cancel">Отмена</button>
+      <span class="edit-hint">${editing.md ? 'Ctrl+Enter — сохранить, Esc — отмена' : 'Enter — сохранить, Shift+Enter — перенос строки, Esc — отмена'}</span>`;
+    bar.querySelector('.edit-save').addEventListener('click', saveEdit);
+    bar.querySelector('.edit-cancel').addEventListener('click', cancelEdit);
+    (editing.md ? editing.editor : el).after(bar);
+    editing.bar = bar;
+
+    const target = editing.editor;
+    target.focus({ preventScroll: true });
+    if (!editing.md) {  // caret at the end
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      r.collapse(false);
+      getSelection().removeAllRanges();
+      getSelection().addRange(r);
+    }
+  }
+
+  function onEpubKey(e) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveEdit(); }
+    else if (e.key === 'Enter') { e.preventDefault(); document.execCommand('insertLineBreak'); }
+    else if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
+  }
+
+  function onPlainPaste(e) {
+    e.preventDefault();
+    document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+  }
+
+  function finishEdit() {
+    const ed = editing;
+    if (!ed) return;
+    editing = null;
+    ed.bar?.remove();
+    if (ed.md) {
+      ed.editor.remove();
+      ed.hiddenEls.forEach(b => { b.hidden = false; });
+    } else {
+      ed.el.removeAttribute('contenteditable');
+      ed.el.classList.remove('editing');
+      ed.el.removeEventListener('keydown', onEpubKey);
+      ed.el.removeEventListener('paste', onPlainPaste);
+    }
+  }
+
+  function cancelEdit() {
+    if (editing && !editing.md) editing.el.innerHTML = editing.html;
+    finishEdit();
+  }
+
+  async function saveEdit() {
+    const ed = editing;
+    if (!ed || ed.saving) return;
+    ed.saving = true;
+    ed.bar.classList.add('busy');
+    try {
+      if (ed.md) await saveMarkdownBlock(ed);
+      else await saveEpubBlock(ed);
+    } catch (err) {
+      alert('Не удалось сохранить: ' + err.message);  // the editor stays open, nothing is lost
+      ed.saving = false;
+      ed.bar.classList.remove('busy');
+    }
+  }
+
+  async function saveMarkdownBlock(ed) {
+    const sec = bookSections[ed.i];
+    const tokens = sec.tokens;
+    if (tokens.map(t => t.raw).join('') !== sec.md.replace(/\r\n|\r/g, '\n')) {
+      throw new Error('не удалось сопоставить абзац с текстом файла');
+    }
+    const raw = tokens[ed.k].raw;
+    const body = ed.editor.value.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+    if (body === raw.replace(/\s+$/, '')) { finishEdit(); return; }  // nothing changed
+    let md = tokens.map((t, j) => j === ed.k ? (body ? body + raw.match(/\s*$/)[0] : '') : t.raw).join('');
+    if (sec.md.includes('\r\n')) md = md.replace(/\n/g, '\r\n');  // keep the file's line endings
+
+    const onDisk = await writeChapterFile(sec.href, sec.md, md);
+
+    finishEdit();
+    sec.md = md;
+    sec.html = null;
+    sec.indexed = false;
+    const old = reader.querySelector(`.section-wrap[data-i="${ed.i}"]`);
+    if (old) old.replaceWith(buildSection(ed.i));
+    const h = md.match(/^#{1,3}\s+(.+)$/m);
+    if (h && chapters[ed.i] && chapters[ed.i].href === sec.href && chapters[ed.i].title !== h[1].trim()) {
+      chapters[ed.i].title = h[1].trim();
+      renderToc(chapters);
+      updateActiveChapter();
+    }
+    toast(onDisk ? 'Сохранено в файл ' + sec.href : 'Сохранено в читалке (файл на диске не изменён: нет доступа к папке)');
+  }
+
+  // write the chapter back to the folder on disk (if we have it) and update the stored copy
+  async function writeChapterFile(name, expectedOld, text) {
+    const id = currentId;
+    const data = await idbLoad(id);
+    let onDisk = false;
+    if (data.handle) {
+      let perm = await data.handle.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') perm = await data.handle.requestPermission({ mode: 'readwrite' });
+      if (perm === 'granted') {
+        let dir = data.handle;
+        try { dir = await dir.getDirectoryHandle('chapters'); } catch {}
+        const fh = await dir.getFileHandle(name);
+        const current = await (await fh.getFile()).text();
+        if (current !== expectedOld) {
+          throw new Error('файл ' + name + ' изменился на диске после открытия книги. Нажми «обновить» у книги и повтори правку');
+        }
+        const w = await fh.createWritable();
+        await w.write(text);
+        await w.close();
+        onDisk = true;
+      }
+    }
+    const files = data.files.map(f => f.name === name ? { ...f, text } : f);
+    await idbSave(id, { ...data, files });
+    return onDisk;
+  }
+
+  async function saveEpubBlock(ed) {
+    const el = ed.el;
+    if (el.innerHTML === ed.html) { finishEdit(); return; }
+    const sec = bookSections[ed.i];
+    const entry = bookZip && bookZip.file(sec.path);
+    if (!entry) throw new Error('файл главы не найден в книге');
+
+    const src = await entry.async('text');
+    let doc = new DOMParser().parseFromString(src, 'application/xhtml+xml');
+    const xml = !doc.querySelector('parsererror');
+    if (!xml) doc = new DOMParser().parseFromString(src, 'text/html');
+    const body = doc.querySelector('body');
+    const target = body && editableBlocks(body)[ed.k];
+    const norm = s => s.replace(/\s+/g, ' ').trim();
+    if (!target || norm(target.textContent) !== norm(ed.text)) {
+      throw new Error('не удалось найти этот абзац в файле книги');
+    }
+
+    // edited HTML → nodes of the book's document (XHTML stays well-formed)
+    const tmp = document.createElement('div');
+    tmp.innerHTML = el.innerHTML;
+    tmp.querySelectorAll('[data-src]').forEach(n => n.removeAttribute('data-src'));
+    target.replaceChildren(...[...tmp.childNodes].map(n => doc.importNode(n, true)));
+
+    let out;
+    if (xml) {
+      out = new XMLSerializer().serializeToString(doc);
+      const decl = src.match(/^\s*(<\?xml[^>]*\?>)/);
+      if (decl && !out.startsWith('<?xml')) out = decl[1] + '\n' + out;
+    } else {
+      out = '<!DOCTYPE html>\n' + doc.documentElement.outerHTML;
+    }
+    bookZip.file(sec.path, out);
+    bookZip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+    const ab = await bookZip.generateAsync({ type: 'arraybuffer', mimeType: 'application/epub+zip', compression: 'DEFLATE' });
+    await idbSave(currentId, ab);
+
+    finishEdit();
+    // cache the edited chapter for when it's rebuilt after scrolling away
+    const div = reader.querySelector(`#section-${ed.i}`);
+    if (div) sec.html = div.innerHTML;
+    toast('Сохранено в книге');
+  }
+
   const wraps = () => reader.querySelectorAll('.section-wrap');
 
   // change the DOM above the screen without moving the text on screen
@@ -808,6 +1103,7 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
       keepingPosition(first, () => reader.insertBefore(buildSection(--win.start), first));
       w = wraps();
     }
+    if (editing) return;  // don't drop the chapter being edited
     // drop chapters that are far away (2x the margin, so they don't flip-flop)
     while (w.length > 1 && w[w.length - 1].getBoundingClientRect().top > innerHeight + 2 * edge) {
       w[w.length - 1].remove();
@@ -824,6 +1120,7 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
 
   // render a fresh window at chapter i, `frac` of the way into it, `offset` px below the top edge
   function goToSection(i, frac = 0, offset = 0) {
+    if (editing) cancelEdit();
     wraps().forEach(w => w.remove());
     if (!bookSections.length) return;
     i = Math.max(0, Math.min(i | 0, bookSections.length - 1));
@@ -1133,7 +1430,7 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
 
   /* ── Keyboard shortcuts ── */
   document.addEventListener('keydown', e => {
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
     if (e.key === 'b' || e.key === 'B' || e.key === 'и' || e.key === 'И') {
       toggleSidebar();
     }
