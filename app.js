@@ -199,12 +199,25 @@
   // natural order; drop variants like "chapter-483-gpt54.md" when "chapter-483.md" exists
   function orderChapterFiles(files) {
     const names = new Set(files.map(f => f.name.toLowerCase()));
+    // "chapter-483-gpt54.md" is a variant of "chapter-483.md" (suffix starts with a letter);
+    // "chapter-218.5.md" is a chapter of its own
+    const variantOf = name => {
+      const m = name.match(/^(.*?\d+(?:\.\d+)?)[-_ ]+[^\d\s.].*\.md$/i);
+      return m && names.has((m[1] + '.md').toLowerCase());
+    };
+    // sort by the text before the number, then the number itself (218 < 218.5 < 219)
+    const key = name => {
+      const m = name.match(/^(.*?)(\d+(?:\.\d+)?)/);
+      return m ? { pre: m[1], num: parseFloat(m[2]) } : { pre: name, num: -1 };
+    };
     return files
-      .filter(f => {
-        const m = f.name.match(/^(.*?\d+)[^\d].*\.md$/i);
-        return !(m && names.has((m[1] + '.md').toLowerCase()));
-      })
-      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+      .filter(f => !variantOf(f.name))
+      .sort((a, b) => {
+        const ka = key(a.name), kb = key(b.name);
+        return ka.pre.localeCompare(kb.pre, undefined, { sensitivity: 'base' })
+          || ka.num - kb.num
+          || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+      });
   }
 
   function renderMarkdownBook(files) {
