@@ -64,7 +64,8 @@
   }
 
   /* ── Folder of .md chapters ──
-     Stored in IDB as { kind: 'folder', handle?, files: [{ name, text }] }.
+     Stored in IDB as { kind: 'folder', handle?, files: [{ name, text }], images }.
+     `images` holds the pictures the chapters refer to: { [src as written]: { blob, w, h } }.
      With a directory handle (Chrome/Edge) chapters are re-read from disk on open;
      `files` is the last snapshot, used when access to the folder isn't granted. */
   async function pickFolder() {
@@ -76,21 +77,24 @@
     }
     let handle;
     try { handle = await window.showDirectoryPicker({ id: 'md-books' }); } catch { return; }  // cancelled
-    const files = await readFolderHandle(handle);
+    const { files, images } = await readFolderHandle(handle);
     if (!files.length) { alert('В папке не найдено .md глав (ожидается подпапка chapters)'); return; }
-    await addFolderBook(handle.name, { kind: 'folder', handle, files });
+    await addFolderBook(handle.name, { kind: 'folder', handle, files, images });
   }
 
   async function handleFolderInput() {
-    const all = [...folderInput.files].filter(f => f.name.toLowerCase().endsWith('.md'));
+    const everything = [...folderInput.files];
+    const all = everything.filter(f => f.name.toLowerCase().endsWith('.md'));
     folderInput.value = '';
     // webkitRelativePath: "Book/chapters/chapter-001.md"
     let picked = all.filter(f => f.webkitRelativePath.split('/').slice(-2, -1)[0] === 'chapters');
     if (!picked.length) picked = all.filter(f => f.webkitRelativePath.split('/').length === 2);
     if (!picked.length) { alert('В папке не найдено .md глав (ожидается подпапка chapters)'); return; }
     const files = await Promise.all(picked.map(async f => ({ name: f.name, text: await f.text() })));
-    const rootName = picked[0].webkitRelativePath.split('/')[0];
-    await addFolderBook(rootName, { kind: 'folder', files });
+    const dirs = picked[0].webkitRelativePath.split('/').slice(0, -1);
+    const byPath = new Map(everything.map(f => [f.webkitRelativePath, f]));
+    const images = await loadImages(files, path => byPath.get(resolvePath(dirs, path)?.join('/')));
+    await addFolderBook(dirs[0], { kind: 'folder', files, images });
   }
 
   async function handleMdInput() {
@@ -103,7 +107,7 @@
       const files = await Promise.all(picked.map(async f => ({ name: f.name, text: await f.text() })));
       const data = await idbLoad(targetId);
       await idbSave(targetId, { ...data, kind: 'folder', files });
-      if (currentId === targetId) rerenderFolderBook(files);
+      if (currentId === targetId) rerenderFolderBook(files, data?.images);
       return;
     }
     const folderBooks = getLibrary().filter(b => b.kind === 'folder');
@@ -116,14 +120,75 @@
 
   async function readFolderHandle(handle) {
     let dir = handle;
-    try { dir = await handle.getDirectoryHandle('chapters'); } catch {}  // or chapters are in the folder itself
+    let dirs = [];
+    try {
+      dir = await handle.getDirectoryHandle('chapters');
+      dirs = ['chapters'];
+    } catch {}  // or chapters are in the folder itself
     const files = [];
     for await (const entry of dir.values()) {
       if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.md')) {
         files.push({ name: entry.name, text: await (await entry.getFile()).text() });
       }
     }
-    return files;
+    const images = await loadImages(files, async path => {
+      const parts = resolvePath(dirs, path);
+      if (!parts || !parts.length) return null;
+      let d = handle;
+      for (const seg of parts.slice(0, -1)) d = await d.getDirectoryHandle(seg);
+      return (await d.getFileHandle(parts.at(-1))).getFile();
+    });
+    return { files, images };
+  }
+
+  /* pictures in .md chapters: ![](../images/x.webp) or <img src="..."> */
+  const IMAGE_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+                        svg: 'image/svg+xml', webp: 'image/webp', bmp: 'image/bmp', avif: 'image/avif' };
+  const imageExt = src => src.split(/[?#]/)[0].split('.').pop().toLowerCase();
+
+  // path relative to the chapters' folder → path parts from the book folder (null: outside of it)
+  function resolvePath(dirs, path) {
+    const parts = [...dirs];
+    for (const seg of path.split('/')) {
+      if (seg === '..') { if (!parts.length) return null; parts.pop(); }
+      else if (seg && seg !== '.') parts.push(seg);
+    }
+    return parts;
+  }
+
+  // getFile(path) → File; a missing picture is skipped
+  async function loadImages(files, getFile) {
+    const srcs = new Set();
+    const tpl = document.createElement('template');
+    for (const f of files) {
+      if (!/!\[|<img/i.test(f.text)) continue;
+      tpl.innerHTML = marked.parse(f.text);
+      tpl.content.querySelectorAll('img[src]').forEach(img => srcs.add(img.getAttribute('src')));
+    }
+    const images = {};
+    for (const src of srcs) {
+      const type = IMAGE_TYPES[imageExt(src)];
+      if (!type || /^([a-z][a-z\d+.-]*:|\/)/i.test(src)) continue;  // web links, absolute paths
+      try {
+        let path = src.split(/[?#]/)[0];
+        try { path = decodeURIComponent(path); } catch {}
+        const file = await getFile(path);
+        if (!file) continue;
+        const blob = new Blob([await file.arrayBuffer()], { type });
+        let w = 0, h = 0;  // known size → the text doesn't jump when the picture loads
+        try { const bmp = await createImageBitmap(blob); w = bmp.width; h = bmp.height; bmp.close(); } catch {}
+        images[src] = { blob, w, h };
+      } catch {}
+    }
+    return images;
+  }
+
+  let imageUrls = new Map();  // src → { url, w, h } for the open .md book
+
+  function setBookImages(images) {
+    imageUrls.forEach(im => URL.revokeObjectURL(im.url));
+    imageUrls = new Map(Object.entries(images || {}).map(([src, im]) =>
+      [src, { url: URL.createObjectURL(im.blob), w: im.w, h: im.h }]));
   }
 
   async function addFolderBook(folderName, data) {
@@ -151,9 +216,9 @@
       let perm = await data.handle.queryPermission({ mode: 'read' });
       if (perm === 'prompt') perm = await data.handle.requestPermission({ mode: 'read' });
       if (perm !== 'granted') return data;
-      const files = await readFolderHandle(data.handle);
+      const { files, images } = await readFolderHandle(data.handle);
       if (!files.length) return data;
-      const fresh = { ...data, files };
+      const fresh = { ...data, files, images };
       await idbSave(id, fresh);
       return fresh;
     } catch {
@@ -177,10 +242,10 @@
       let perm = await data.handle.queryPermission({ mode: 'read' });
       if (perm === 'prompt') perm = await data.handle.requestPermission({ mode: 'read' });
       if (perm !== 'granted') throw new Error('нет доступа к папке');
-      const files = await readFolderHandle(data.handle);
+      const { files, images } = await readFolderHandle(data.handle);
       if (!files.length) throw new Error('в папке не найдено .md глав');
-      await idbSave(id, { ...data, files });
-      if (currentId === id) rerenderFolderBook(files);
+      await idbSave(id, { ...data, files, images });
+      if (currentId === id) rerenderFolderBook(files, images);
     } catch (err) {
       alert('Не удалось обновить: ' + err.message);
     } finally {
@@ -189,9 +254,9 @@
   }
 
   // re-render the open book in place, keeping the reading position
-  function rerenderFolderBook(files) {
+  function rerenderFolderBook(files, images) {
     saveScrollPosition();
-    renderMarkdownBook(files);
+    renderMarkdownBook(files, images);
     renderToc(chapters);
     restorePosition(localStorage.getItem(`epub-progress-${currentId}`));
   }
@@ -220,7 +285,8 @@
       });
   }
 
-  function renderMarkdownBook(files) {
+  function renderMarkdownBook(files, images) {
+    setBookImages(images);
     const ordered = orderChapterFiles(files);
     const sections = ordered.map(f => ({ href: f.name, md: f.text }));  // parsed when shown
     chapters = ordered.map(f => {
@@ -241,9 +307,15 @@
     const title = book.title || book.name;
     const ordered = orderChapterFiles(data.files);
     const xmlEsc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const pics = new Map(Object.entries(data.images || {}).map(([src, im], i) =>
+      [src, { file: `images/img${String(i + 1).padStart(4, '0')}.${imageExt(src)}`, blob: im.blob }]));
     const toXhtml = html => {
       // HTML → well-formed XHTML (self-closed <br/>, <hr/>, escaped entities)
       const body = new DOMParser().parseFromString(html, 'text/html').body;
+      body.querySelectorAll('img[src]').forEach(img => {
+        const pic = pics.get(img.getAttribute('src'));
+        if (pic) img.setAttribute('src', pic.file);
+      });
       const ser = new XMLSerializer();
       return [...body.childNodes].map(n => ser.serializeToString(n)).join('\n');
     };
@@ -287,6 +359,7 @@ ${body}
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
     <item id="css" href="style.css" media-type="text/css"/>
 ${items.map((it, i) => `    <item id="c${i + 1}" href="${it.file}" media-type="application/xhtml+xml"/>`).join('\n')}
+${[...pics.values()].map((p, i) => `    <item id="img${i + 1}" href="${p.file}" media-type="${p.blob.type}"/>`).join('\n')}
   </manifest>
   <spine toc="ncx">
 ${items.map((it, i) => `    <itemref idref="c${i + 1}"/>`).join('\n')}
@@ -306,7 +379,8 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
   </navMap>
 </ncx>`);
 
-    zip.file('OEBPS/style.css', 'body { line-height: 1.6; }\np { margin: 0 0 0.6em; }\nhr { border: none; border-top: 1px solid #999; margin: 1.5em 0; }\n');
+    zip.file('OEBPS/style.css', 'body { line-height: 1.6; }\np { margin: 0 0 0.6em; }\nhr { border: none; border-top: 1px solid #999; margin: 1.5em 0; }\nimg { max-width: 100%; height: auto; }\n');
+    pics.forEach(p => zip.file('OEBPS/' + p.file, p.blob));
     items.forEach(it => zip.file('OEBPS/' + it.file, page(it.title, it.html)));
 
     const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip', compression: 'DEFLATE' });
@@ -549,7 +623,7 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
       if (data.kind === 'folder') {
         data = await refreshFolder(id, data);
         if (currentId !== id) return;  // switched to another book meanwhile
-        renderMarkdownBook(data.files);
+        renderMarkdownBook(data.files, data.images);
       } else {
         await renderEpub(data);
       }
@@ -821,6 +895,12 @@ ${items.map((it, i) => `    <navPoint id="np${i + 1}" playOrder="${i + 1}"><navL
       if (t.type === 'space') return;
       tpl.innerHTML = marked.parser(Object.assign([t], { links: tokens.links }));
       [...tpl.content.children].forEach(el => { el.dataset.src = k; });
+      tpl.content.querySelectorAll('img[src]').forEach(img => {
+        const im = imageUrls.get(img.getAttribute('src'));
+        if (!im) return;
+        img.setAttribute('src', im.url);
+        if (im.w && !img.hasAttribute('width') && !img.hasAttribute('height')) { img.width = im.w; img.height = im.h; }
+      });
       html += tpl.innerHTML;
     });
     sec.indexed = true;
